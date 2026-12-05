@@ -27,7 +27,13 @@ statement is running (`StatementsInProgress` otherwise) and no btree transaction
 **Test.** `tests/integration/connection.rs`:
 `test_search_path_change_is_refused_while_a_transaction_holds_a_snapshot` covers the
 refusal inside a read transaction, the refusal while a statement is mid-step, success
-after reset, and success after a deferred BEGIN. It does not compile without the change.
+after reset, and success after a deferred BEGIN. It does not compile without the change. A second test,
+`test_plain_search_path_change_takes_effect_inside_a_transaction`, documents the current
+hazard: after `BEGIN; SELECT x FROM t` under `main`, a plain `set_search_path` makes the
+same query in the same transaction read `v2.t`.
+
+Local run (2026-12-05, rustc 1.88): `cargo test -p core_tester --test integration_tests
+connection::` gives 18 passed, 0 failed; `rustfmt --check` clean on both files.
 
 **Follow-up, if wanted.** A SQL surface for the SQLite dialect (for example a pragma), so
 that clients that only speak SQL, such as remote sessions over the Turso protocol, can

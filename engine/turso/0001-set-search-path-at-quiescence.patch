@@ -1,0 +1,97 @@
+diff --git a/core/connection.rs b/core/connection.rs
+index a363800..6e2fa4e 100644
+--- a/core/connection.rs
++++ b/core/connection.rs
+@@ -3416,6 +3416,24 @@ impl Connection {
+         self.bump_prepare_context_generation();
+     }
+ 
++    /// Like [`Connection::set_search_path`], but only at a quiescence point
++    /// of this connection: no statement is running and no transaction holds
++    /// a snapshot (a deferred BEGIN that has not read yet is fine). This lets
++    /// a session move to another set of namespaces, such as the tables of a
++    /// new schema version, without one transaction seeing names resolve two
++    /// ways. Returns `StatementsInProgress` or `Busy` and leaves the search
++    /// path unchanged otherwise.
++    pub fn set_search_path_at_quiescence(&self, search_path: Option<Vec<String>>) -> Result<()> {
++        if self.has_active_root_statement() {
++            return Err(LimboError::StatementsInProgress("change search path"));
++        }
++        if !self.get_tx_state().no_btree_tx_open() {
++            return Err(LimboError::Busy);
++        }
++        self.set_search_path(search_path);
++        Ok(())
++    }
++
+     /// The search path set with [`Connection::set_search_path`].
+     pub fn search_path(&self) -> Option<Vec<String>> {
+         self.search_path.read().clone()
+diff --git a/tests/integration/connection.rs b/tests/integration/connection.rs
+index 91dd0cb..ef85959 100644
+--- a/tests/integration/connection.rs
++++ b/tests/integration/connection.rs
+@@ -425,3 +425,63 @@ fn open_db(io: &Arc<dyn IO>, path: &str, dialect: Arc<dyn Dialect>) -> Result<Ar
+     let db_file = Arc::new(DatabaseFile::new(file));
+     Database::open(io.clone(), path, OpenOptions::new(dialect).storage(db_file))
+ }
++
++#[test]
++fn test_search_path_change_is_refused_while_a_transaction_holds_a_snapshot() {
++    let temp_dir = TempDir::new().unwrap();
++    let main_path = temp_dir.path().join("main.db");
++    let conn = open_connection_with_opts(&main_path, DatabaseOpts::new().with_attach(true));
++    conn.execute("ATTACH ':memory:v2' AS v2").unwrap();
++    conn.execute("CREATE TABLE main.t(x INTEGER); INSERT INTO main.t VALUES(1)")
++        .unwrap();
++    conn.execute("CREATE TABLE v2.t(x INTEGER); INSERT INTO v2.t VALUES(2)")
++        .unwrap();
++    conn.set_search_path(Some(vec!["main".to_string()]));
++
++    conn.execute("BEGIN").unwrap();
++    assert_eq!(query_single_i64(&conn, "SELECT x FROM t"), 1);
++    let Err(LimboError::Busy) =
++        conn.set_search_path_at_quiescence(Some(vec!["v2".to_string(), "main".to_string()]))
++    else {
++        panic!("a transaction that already read must keep the search path it read with");
++    };
++    assert_eq!(query_single_i64(&conn, "SELECT x FROM t"), 1);
++    conn.execute("COMMIT").unwrap();
++
++    let mut stmt = conn.prepare("SELECT x FROM t").unwrap();
++    assert!(matches!(stmt.step().unwrap(), turso_core::StepResult::Row));
++    assert!(matches!(
++        conn.set_search_path_at_quiescence(Some(vec!["v2".to_string(), "main".to_string()])),
++        Err(LimboError::StatementsInProgress(_))
++    ));
++    stmt.reset().unwrap();
++    drop(stmt);
++
++    conn.set_search_path_at_quiescence(Some(vec!["v2".to_string(), "main".to_string()]))
++        .unwrap();
++    assert_eq!(query_single_i64(&conn, "SELECT x FROM t"), 2);
++
++    conn.execute("BEGIN").unwrap();
++    conn.set_search_path_at_quiescence(Some(vec!["main".to_string()]))
++        .unwrap();
++    assert_eq!(query_single_i64(&conn, "SELECT x FROM t"), 1);
++    conn.execute("COMMIT").unwrap();
++}
++
++#[test]
++fn test_plain_search_path_change_takes_effect_inside_a_transaction() {
++    let temp_dir = TempDir::new().unwrap();
++    let main_path = temp_dir.path().join("main.db");
++    let conn = open_connection_with_opts(&main_path, DatabaseOpts::new().with_attach(true));
++    conn.execute("ATTACH ':memory:v2' AS v2").unwrap();
++    conn.execute("CREATE TABLE main.t(x INTEGER); INSERT INTO main.t VALUES(1)")
++        .unwrap();
++    conn.execute("CREATE TABLE v2.t(x INTEGER); INSERT INTO v2.t VALUES(2)")
++        .unwrap();
++    conn.set_search_path(Some(vec!["main".to_string()]));
++    conn.execute("BEGIN").unwrap();
++    assert_eq!(query_single_i64(&conn, "SELECT x FROM t"), 1);
++    conn.set_search_path(Some(vec!["v2".to_string(), "main".to_string()]));
++    assert_eq!(query_single_i64(&conn, "SELECT x FROM t"), 2);
++    conn.execute("COMMIT").unwrap();
++}
