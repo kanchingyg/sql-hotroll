@@ -1,3 +1,5 @@
+# Applies cleanly to tursodatabase/turso main at commit 3d9114e69c1494889ce2a9be3edc5445e547f2d7 (2026-12-05, 0.9.0-pre.8).
+# Apply with: git apply engine/turso/0001-set-search-path-at-quiescence.patch   (from the turso repo root)
 diff --git a/core/connection.rs b/core/connection.rs
 index a363800..6e2fa4e 100644
 --- a/core/connection.rs

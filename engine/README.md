@@ -11,7 +11,7 @@ itself refuses to change it unless the connection is quiescent.
 |---|---|
 | `sqlite/0001-hotroll-epoch.patch` | Patch against SQLite 3.54.1 (222 lines incl. a TCL test). Adds `PRAGMA hotroll_epoch` behind `-DSQLITE_ENABLE_HOTROLL`. |
 | `sqlite/build.sh` | Downloads SQLite 3.54.1 (sha256-checked), applies the patch, builds `libsqlite3.so` into `sqlite/build/`. |
-| `turso/0001-set-search-path-at-quiescence.patch` | The same gate for Turso Database (Rust): `Connection::set_search_path_at_quiescence`. |
+| `turso/0001-set-search-path-at-quiescence.patch` | The same gate for Turso Database (Rust): `Connection::set_search_path_at_quiescence`. Applies to turso main at 3d9114e69c14 (2026-12-05); tests 18/18, fmt and clippy clean. |
 | `proposals/` | Ready-to-send texts for Cloudflare D1, Turso and the SQLite forum. Nothing has been sent. |
 | `../harness/engine/` | bun:ffi binding, shared fixture, the skew experiment, a 4-process concurrency worker, overhead benches. |
 | `../test/engine-epoch.test.ts` | 13 tests, run by `bun test` (skipped if the library is not built). |
@@ -47,6 +47,7 @@ bun run engine:skew                      # 30 seeds x 2 arms -> results/engine_e
 
 ## Results (2026-12-05, this sandbox)
 
+- SQLite 3.54.1 is still the latest release (checked 2026-12-05); a fresh build from the sha256-checked tarball applies the patch and passes `test/hotroll1.test` 14/14.
 - Skew experiment, 25 tabs as 25 real connections, 1200 requests, 30 seeds:
   global in-place cutover 482/1200 schema errors in every run; engine epochs
   0/1200 in every run, 21 promotions correctly refused mid-transaction, 0
