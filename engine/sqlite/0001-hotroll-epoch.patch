@@ -1,0 +1,306 @@
+diff --git a/src/build.c b/src/build.c
+index 3a46ec2..1601a97 100644
+--- a/src/build.c
++++ b/src/build.c
+@@ -396,6 +396,27 @@ Table *sqlite3FindTable(sqlite3 *db, const char *zName, const char *zDatabase){
+   return p;
+ }
+ 
++#ifdef SQLITE_ENABLE_HOTROLL
++/*
++** SQ-HotRoll epoch resolution.  If the connection has a non-zero schema
++** epoch N and this is a top-level statement (not a trigger program and not
++** the schema parser), return the physical table "zName__vN" if it exists.
++** Otherwise return NULL so that the normal lookup runs.
++*/
++Table *sqlite3HotrollFindTable(
++  Parse *pParse,
++  const char *zName,
++  const char *zDbase
++){
++  sqlite3 *db = pParse->db;
++  char zPhys[256];
++  if( db->iHotrollEpoch<=0 || db->init.busy || pParse->pToplevel ) return 0;
++  if( sqlite3Strlen30(zName)>200 ) return 0;
++  sqlite3_snprintf(sizeof(zPhys), zPhys, "%s__v%d", zName, db->iHotrollEpoch);
++  return sqlite3FindTable(db, zPhys, zDbase);
++}
++#endif
++
+ /*
+ ** Locate the in-memory structure that describes a particular database
+ ** table given the name of that table and (optionally) the name of the
+@@ -423,7 +444,12 @@ Table *sqlite3LocateTable(
+     return 0;
+   }
+ 
++#ifdef SQLITE_ENABLE_HOTROLL
++  p = sqlite3HotrollFindTable(pParse, zName, zDbase);
++  if( p==0 ) p = sqlite3FindTable(db, zName, zDbase);
++#else
+   p = sqlite3FindTable(db, zName, zDbase);
++#endif
+   if( p==0 ){
+ #ifndef SQLITE_OMIT_VIRTUALTABLE
+     /* If zName is the not the name of a table in the schema created using
+@@ -493,7 +519,21 @@ Table *sqlite3LocateTableItem(
+     assert( !p->fg.isSubquery );
+     zDb = p->u4.zDatabase;
+   }
++#ifdef SQLITE_ENABLE_HOTROLL
++  {
++    Table *pTab = sqlite3LocateTable(pParse, flags, p->zName, zDb);
++    /* Keep the logical name usable as a column qualifier ("orders.x") when
++    ** the epoch mapped it onto a physical "orders__vN" table. */
++    if( pTab && p->zAlias==0 && p->zName
++     && sqlite3StrICmp(pTab->zName, p->zName)!=0
++    ){
++      p->zAlias = sqlite3DbStrDup(pParse->db, p->zName);
++    }
++    return pTab;
++  }
++#else
+   return sqlite3LocateTable(pParse, flags, p->zName, zDb);
++#endif
+ }
+ 
+ /*
+diff --git a/src/pragma.c b/src/pragma.c
+index d87e75c..e31f2e1 100644
+--- a/src/pragma.c
++++ b/src/pragma.c
+@@ -2742,6 +2742,89 @@ void sqlite3Pragma(
+     break;
+   }
+ 
++#ifdef SQLITE_ENABLE_HOTROLL
++  /*
++  **   PRAGMA hotroll_epoch
++  **   PRAGMA hotroll_epoch = N
++  **
++  ** Session-quiescence-gated schema epochs (SQ-HotRoll).  While N>0, an
++  ** unqualified or schema-qualified table name X in a top-level statement
++  ** resolves to the physical table "X__vN" when that table exists.  Each
++  ** connection carries its own epoch, so connections at epoch 1 and epoch 2
++  ** are served their own schema by the same database at the same time.
++  **
++  ** The epoch may only change at a quiescence boundary of this connection:
++  ** no other statement is running and no attached database holds an open
++  ** read or write transaction (a deferred BEGIN with no reads yet is still
++  ** quiescent).  Otherwise the pragma fails with SQLITE_BUSY and the epoch
++  ** is unchanged.  N must be 0 (off), 1 (the baseline schema: plain names,
++  ** or "X__v1" where present) or an epoch for which at least one "*__vN"
++  ** table exists in the main schema.  A name with no "X__vN" table falls
++  ** back to the plain name, so an existing database needs no renames.  A successful change expires
++  ** every prepared statement so it is reprepared against the new epoch.
++  */
++  case PragTyp_HOTROLL_EPOCH: {
++    sqlite3_int64 N;
++    if( zRight ){
++      int k;
++      if( sqlite3DecOrHexToI64(zRight, &N)!=SQLITE_OK || N<0 || N>0x7fffffff ){
++        sqlite3ErrorMsg(pParse, "hotroll: epoch must be a non-negative integer");
++        goto pragma_out;
++      }
++      if( (int)N!=db->iHotrollEpoch ){
++        if( db->nVdbeActive>0 ){
++          sqlite3ErrorMsg(pParse,
++             "hotroll: not quiescent (%d statement(s) still running)",
++             db->nVdbeActive);
++          pParse->rc = SQLITE_BUSY;
++          goto pragma_out;
++        }
++        for(k=0; k<db->nDb; k++){
++          Btree *pBt = db->aDb[k].pBt;
++          if( pBt && sqlite3BtreeTxnState(pBt)!=SQLITE_TXN_NONE ){
++            sqlite3ErrorMsg(pParse,
++               "hotroll: not quiescent (open transaction on \"%s\")",
++               db->aDb[k].zDbSName);
++            pParse->rc = SQLITE_BUSY;
++            goto pragma_out;
++          }
++        }
++        if( N>1 ){
++          char zSuffix[24];
++          int nSuffix;
++          HashElem *e;
++          int bFound = 0;
++          sqlite3_snprintf(sizeof(zSuffix), zSuffix, "__v%d", (int)N);
++          nSuffix = sqlite3Strlen30(zSuffix);
++          for(e=sqliteHashFirst(&db->aDb[0].pSchema->tblHash); e;
++              e=sqliteHashNext(e)){
++            Table *pTab = (Table*)sqliteHashData(e);
++            int nName = sqlite3Strlen30(pTab->zName);
++            if( nName>nSuffix
++             && sqlite3StrICmp(&pTab->zName[nName-nSuffix], zSuffix)==0
++            ){
++              bFound = 1;
++              break;
++            }
++          }
++          if( !bFound ){
++            /* The schema may be stale: let prepare re-check the cookie and
++            ** retry, as sqlite3LocateTable() does for a missing table. */
++            pParse->checkSchema = 1;
++            sqlite3ErrorMsg(pParse, "hotroll: no tables exist for epoch %d",
++                            (int)N);
++            goto pragma_out;
++          }
++        }
++        db->iHotrollEpoch = (int)N;
++        sqlite3ExpirePreparedStatements(db, 1);
++      }
++    }
++    returnSingleInt(v, db->iHotrollEpoch);
++    break;
++  }
++#endif /* SQLITE_ENABLE_HOTROLL */
++
+ #if defined(SQLITE_DEBUG) || defined(SQLITE_TEST)
+   /*
+   ** Report the current state of file logs for all databases
+diff --git a/src/sqliteInt.h b/src/sqliteInt.h
+index 141ac10..374503f 100644
+--- a/src/sqliteInt.h
++++ b/src/sqliteInt.h
+@@ -1811,6 +1811,9 @@ struct sqlite3 {
+   Db aDbStatic[2];              /* Static space for the 2 default backends */
+   Savepoint *pSavepoint;        /* List of active savepoints */
+   int nAnalysisLimit;           /* Number of index rows to ANALYZE */
++#ifdef SQLITE_ENABLE_HOTROLL
++  int iHotrollEpoch;            /* Schema epoch of this session. 0 = off */
++#endif
+   int busyTimeout;              /* Busy handler timeout, in msec */
+ #ifdef SQLITE_ENABLE_SETLK_TIMEOUT
+   int setlkTimeout;             /* Blocking lock timeout, in msec. -1 -> inf. */
+@@ -5249,6 +5252,9 @@ Table *sqlite3FindTable(sqlite3*,const char*, const char*);
+ #define LOCATE_VIEW    0x01
+ #define LOCATE_NOERR   0x02
+ Table *sqlite3LocateTable(Parse*,u32 flags,const char*, const char*);
++#ifdef SQLITE_ENABLE_HOTROLL
++Table *sqlite3HotrollFindTable(Parse*,const char*,const char*);
++#endif
+ const char *sqlite3PreferredTableName(const char*);
+ Table *sqlite3LocateTableItem(Parse*,u32 flags,SrcItem *);
+ Index *sqlite3FindIndex(sqlite3*,const char*, const char*);
+diff --git a/src/test_config.c b/src/test_config.c
+index 7338622..263099f 100644
+--- a/src/test_config.c
++++ b/src/test_config.c
+@@ -464,6 +464,12 @@ static void set_options(Tcl_Interp *interp){
+   Tcl_SetVar2(interp, "sqlite_options", "gettable", "1", TCL_GLOBAL_ONLY);
+ #endif
+ 
++#ifdef SQLITE_ENABLE_HOTROLL
++  Tcl_SetVar2(interp, "sqlite_options", "hotroll", "1", TCL_GLOBAL_ONLY);
++#else
++  Tcl_SetVar2(interp, "sqlite_options", "hotroll", "0", TCL_GLOBAL_ONLY);
++#endif
++
+ #ifdef SQLITE_ENABLE_ICU
+   Tcl_SetVar2(interp, "sqlite_options", "icu", "1", TCL_GLOBAL_ONLY);
+ #else
+diff --git a/test/hotroll1.test b/test/hotroll1.test
+new file mode 100644
+index 0000000..bf9eb6a
+--- /dev/null
++++ b/test/hotroll1.test
+@@ -0,0 +1,83 @@
++# 2026 December 5
++#
++# The author disclaims copyright to this source code.  In place of
++# a legal notice, here is a blessing:
++#
++#    May you do good and not evil.
++#    May you find forgiveness for yourself and forgive others.
++#    May you share freely, never taking more than you give.
++#
++#***********************************************************************
++# Tests for PRAGMA hotroll_epoch (SQLITE_ENABLE_HOTROLL): per-connection
++# schema epochs with a quiescence-gated change.
++#
++set testdir [file dirname $argv0]
++source $testdir/tester.tcl
++set testprefix hotroll1
++
++ifcapable !hotroll {
++  finish_test
++  return
++}
++
++do_execsql_test 1.0 {
++  PRAGMA journal_mode = wal;
++  CREATE TABLE t1(id INTEGER PRIMARY KEY, full_name);
++  CREATE TABLE t1__v2(id INTEGER PRIMARY KEY, first, last);
++  INSERT INTO t1 VALUES(1, 'Ada Lovelace');
++  INSERT INTO t1__v2 VALUES(1, 'Ada', 'Lovelace');
++  PRAGMA hotroll_epoch;
++} {wal 0}
++
++do_execsql_test 1.1 { SELECT * FROM t1 } {1 {Ada Lovelace}}
++do_execsql_test 1.2 { PRAGMA hotroll_epoch = 2; SELECT * FROM t1 } {2 1 Ada Lovelace}
++do_execsql_test 1.3 { SELECT t1.first FROM t1 WHERE t1.id=1 } {Ada}
++do_catchsql_test 1.4 { SELECT full_name FROM t1 } {1 {no such column: full_name}}
++do_execsql_test 1.5 { PRAGMA hotroll_epoch = 1; SELECT * FROM t1 } {1 1 {Ada Lovelace}}
++do_catchsql_test 1.6 { PRAGMA hotroll_epoch = 9 } {1 {hotroll: no tables exist for epoch 9}}
++do_execsql_test 1.7 { PRAGMA hotroll_epoch } {1}
++
++# Second connection has its own epoch.
++do_test 2.0 {
++  sqlite3 db2 test.db
++  execsql { PRAGMA hotroll_epoch = 2 } db2
++  list [execsql { SELECT * FROM t1 }] [execsql { SELECT * FROM t1 } db2]
++} {{1 {Ada Lovelace}} {1 Ada Lovelace}}
++
++# Quiescence gate: refused while a read transaction is open.
++do_test 3.0 {
++  execsql { BEGIN; SELECT count(*) FROM t1; }
++  set rc [catch { execsql { PRAGMA hotroll_epoch = 2 } } msg]
++  execsql { COMMIT }
++  list $rc $msg [execsql { PRAGMA hotroll_epoch }]
++} {1 {hotroll: not quiescent (open transaction on "main")} 1}
++
++# A deferred BEGIN with no reads yet is quiescent.
++do_execsql_test 3.1 {
++  BEGIN; PRAGMA hotroll_epoch = 2; SELECT last FROM t1; COMMIT;
++} {2 Lovelace}
++
++# Refused while another statement on the connection is running.
++do_test 3.2 {
++  execsql { PRAGMA hotroll_epoch = 1 }
++  set stmt [sqlite3_prepare_v2 db "SELECT id FROM t1" -1 dummy]
++  sqlite3_step $stmt
++  set rc [catch { execsql { PRAGMA hotroll_epoch = 2 } } msg]
++  sqlite3_finalize $stmt
++  list $rc $msg
++} {1 {hotroll: not quiescent (1 statement(s) still running)}}
++
++# Trigger programs are never remapped.
++do_execsql_test 4.0 {
++  PRAGMA hotroll_epoch = 0;
++  CREATE TABLE log(x);
++  CREATE TRIGGER t1__v2_ai AFTER INSERT ON t1__v2 BEGIN
++    INSERT INTO log SELECT count(*) FROM t1;
++  END;
++  PRAGMA hotroll_epoch = 2;
++  INSERT INTO t1 VALUES(2, 'Grace', 'Hopper');
++  SELECT * FROM log;
++} {0 2 1}
++
++db2 close
++finish_test
+diff --git a/tool/mkpragmatab.tcl b/tool/mkpragmatab.tcl
+index 78127f7..7671d96 100644
+--- a/tool/mkpragmatab.tcl
++++ b/tool/mkpragmatab.tcl
+@@ -399,6 +399,10 @@ set pragma_def {
+   NAME: analysis_limit
+   FLAG: Result0
+ 
++  NAME: hotroll_epoch
++  FLAG: Result0 NeedSchema
++  IF:   defined(SQLITE_ENABLE_HOTROLL)
++
+   NAME: optimize
+   FLAG: Result1 NeedSchema
+ 

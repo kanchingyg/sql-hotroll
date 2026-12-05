@@ -32,7 +32,11 @@
   "scripts": {
     "test": "bun test",
     "typecheck": "tsc --noEmit",
-    "verify:physics": "bun run testbeds/run-all.ts"
+    "verify:physics": "bun run testbeds/run-all.ts",
+    "engine:build": "./engine/sqlite/build.sh",
+    "engine:test": "bun test test/engine-epoch.test.ts",
+    "engine:skew": "RUNS=30 WRITE_RESULTS=1 bun harness/engine/skew-experiment.ts",
+    "engine:proof": "./proofs/check_engine_gate.sh"
   },
   "repository": {
     "type": "git",

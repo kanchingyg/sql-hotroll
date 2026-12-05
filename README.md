@@ -43,6 +43,10 @@ Not published to npm yet — install from JSR or clone this repo.
    - Implements a pure-WebCrypto OpenSSH `PROTOCOL.sshsig` parser (`verifyOpenSshSkSignatureEnvelope()` in `src/hardware-auth.ts`) that closes two empirical verification flaws discovered in OpenSSH `10.0p2` `ssh-keygen -Y verify` (which rejects `verify-required` in `allowed_signers` and ignores the 5-byte FIDO2 `flags` + `counter` trailer inside 69-byte `sk-ssh-ed25519@openssh.com` signature blobs, accepting `flags = 0x00` or regressed `counter` values).
    - Provides a DEC Mode 2026 synchronized differential TUI (`hotroll watch` / `hotroll ci-gate`) with `[M]` hardware authenticator support across FIDO2/CTAP2 YubiKey (`sk-ssh-ed25519@openssh.com`), ThinkPad/Linux `fprintd` + TPM 2.0 (`/dev/tpmrm0`), Windows Hello for Business TPM 2.0, macOS Touch ID Secure Enclave, and PIV/CAC smartcards (`PKCS#11` slot `9c` / `SSH_AUTH_SOCK`).
 
+## Engine-Level Epochs (experimental, `engine/`)
+
+The cohort decision can also live inside the database engine. `engine/sqlite/0001-hotroll-epoch.patch` adds `PRAGMA hotroll_epoch` to SQLite 3.54.1: each connection carries its own schema epoch, `orders` resolves to `orders__vN` for that connection, and the engine refuses to change the epoch unless the connection is quiescent (no running statement, no open snapshot). On the paper's SPA workload with 25 tabs as 25 real connections, a global in-place migration fails 482/1200 requests per run and engine epochs fail 0/1200 (30 seeds, `results/engine_epoch_skew.json`). See [`engine/README.md`](engine/README.md); build with `./engine/sqlite/build.sh`, test with `bun test test/engine-epoch.test.ts`, model-check with `./proofs/check_engine_gate.sh`.
+
 ## Reproducibility & Verification Commands
 
 ```bash

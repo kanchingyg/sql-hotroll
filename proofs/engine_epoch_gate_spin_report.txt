@@ -1,0 +1,7 @@
+== gated engine (expected: errors: 0) ==
+State-vector 64 byte, depth reached 84, errors: 0
+  1792108 states, stored
+  4892765 transitions (= stored+matched)
+== mutant without gate (expected: errors: 1, assertion (A)) ==
+pan:1: assertion violated (txn_epoch[i]==epoch[i]) (at depth 65)
+State-vector 64 byte, depth reached 78, errors: 1
